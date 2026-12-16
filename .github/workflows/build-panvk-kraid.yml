@@ -39,6 +39,8 @@ jobs:
           python3 -m pip install --break-system-packages \
             'meson>=1.7.0,<2' ninja mako packaging pyyaml
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain for Android
@@ -97,6 +99,8 @@ jobs:
         working-directory: zenith
         run: |
           set -euo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          meson --version
           ./scripts/bootstrap-host-tools.sh
 
       - name: Build Android target dependencies
