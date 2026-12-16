@@ -1,0 +1,195 @@
+name: Build PanVK (kbase + Kraid)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch atau tag dari zenithblue-oss/panvk-kbase-android'
+        required: false
+        default: 'panvk-kbase-v26.3.1'
+  push:
+    tags:
+      - 'kraid-*'
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: https://github.com/zenithblue-oss/panvk-kbase-android.git
+  SOURCE_REF: ${{ github.event.inputs.source_ref || 'panvk-kbase-v26.3.1' }}
+  NDK_VERSION: r29
+  ANDROID_API: '29'
+  PROFILE: g615-v11-csf
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 llvm-18-dev libclang-18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev glslang-tools pkg-config \
+            ca-certificates curl unzip zip git python3-pip python3-setuptools
+          python3 -m pip install --break-system-packages \
+            'meson>=1.7.0,<2' ninja mako packaging pyyaml
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+
+      - name: Set up Rust toolchain for Android
+        run: |
+          set -euo pipefail
+          rustup default stable
+          rustc --version
+          rustup target add aarch64-linux-android
+          cargo install bindgen-cli --version 0.71.1 --locked
+          bindgen --version
+
+      - name: Cache Android NDK
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk-${{ env.NDK_VERSION }}
+          key: android-ndk-${{ env.NDK_VERSION }}
+
+      - name: Download Android NDK
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/ndk.zip -d "$HOME"
+          rm -f /tmp/ndk.zip
+
+      - name: Fetch PanVK kbase source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" zenith
+          git -C zenith log -1 --oneline
+
+      - name: Fetch pinned Mesa with Kraid crate
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          MESA_REPO=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaRepo'])")
+          MESA_COMMIT=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'])")
+          echo "Mesa commit: $MESA_COMMIT"
+          mkdir -p work/mesa
+          git -C work/mesa init -q
+          git -C work/mesa remote add origin "$MESA_REPO"
+          git -C work/mesa fetch --depth 1 origin "$MESA_COMMIT"
+          git -C work/mesa checkout -q --detach FETCH_HEAD
+          ./scripts/fetch-mesa.sh
+          test -f work/mesa/src/panfrost/compiler/kraid/lib.rs
+          ls work/mesa/src/panfrost/compiler/kraid | head -10
+
+      - name: Apply kbase patches
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          ./scripts/apply-patches.sh --profile "$PROFILE"
+
+      - name: Build host codegen tools
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          ./scripts/bootstrap-host-tools.sh
+
+      - name: Build Android target dependencies
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$HOME/android-ndk-${NDK_VERSION}"
+          ./scripts/build-android-deps.sh --api "$ANDROID_API" --ndk "$ANDROID_NDK_ROOT"
+          ./scripts/prepare-x11-headers.sh "$PWD/work/android-deps-x11"
+
+      - name: Enable panfrost-rust and Rust Android cross settings
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          export NDK_DIR="$HOME/android-ndk-${NDK_VERSION}"
+          python3 - <<'PY'
+          import os, pathlib
+          ndk = os.environ['NDK_DIR']
+          p = pathlib.Path('meson/android-aarch64.ini')
+          t = p.read_text()
+          t = t.replace(
+              "pkg-config = 'pkg-config'",
+              "pkg-config = 'pkg-config'\nrust = ['rustc', '--target', 'aarch64-linux-android']",
+          )
+          t = t.replace(
+              '[properties]\n',
+              "[properties]\nbindgen_clang_arguments = ['-target', 'aarch64-linux-android', '--sysroot', '" + ndk + "/toolchains/llvm/prebuilt/linux-x86_64/sysroot']\n",
+          )
+          p.write_text(t)
+          PY
+          sed -i 's/-Dpanfrost-kmds=kbase/-Dpanfrost-kmds=kbase -Dpanfrost-rust=true/' scripts/build-android.sh
+          grep -n 'panfrost-rust' scripts/build-android.sh
+          cat meson/android-aarch64.ini
+
+      - name: Build PanVK driver with Kraid
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$HOME/android-ndk-${NDK_VERSION}"
+          ./scripts/build-android.sh --profile "$PROFILE" --api "$ANDROID_API" --ndk "$ANDROID_NDK_ROOT"
+          ls -l "dist/android-${PROFILE}/libvulkan_panfrost.so"
+
+      - name: Verify Kraid is compiled in
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          SO="dist/android-${PROFILE}/libvulkan_panfrost.so"
+          file "$SO"
+          strings "$SO" | grep -q 'PAN_USE_KRAID'
+          echo 'Kraid compiled in: YES (PAN_USE_KRAID option found)'
+
+      - name: Package launcher zip
+        working-directory: zenith
+        run: |
+          set -euo pipefail
+          SO="dist/android-${PROFILE}/libvulkan_panfrost.so"
+          MESA_SHA=$(git -C work/mesa rev-parse --short=8 HEAD)
+          OUT="$GITHUB_WORKSPACE/PanVK-Kraid-Mesa26.3.0-g615-${MESA_SHA}.zip"
+          STAGE="$(mktemp -d)"
+          cp "$SO" "$STAGE/libvulkan_panfrost.so"
+          cp NOTICE.md "$STAGE/NOTICE.txt"
+          cat > "$STAGE/meta.json" <<'EOF'
+          {
+            "schemaVersion": 1,
+            "name": "PanVK Mali Kraid (kbase) (Mesa 26.3.0-devel + Kraid)",
+            "description": "PanVK for Mali GPUs on Arm kbase, Mesa 26.3.0-devel with the Kraid Rust shader compiler. Set PAN_USE_KRAID=all to use Kraid at runtime.",
+            "author": "zenithblue-oss + Kraid (Mesa)",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Mesa 26.3.0-devel (Kraid)",
+            "minApi": 29,
+            "libraryName": "libvulkan_panfrost.so"
+          }
+          EOF
+          (cd "$STAGE" && zip -q "$OUT" libvulkan_panfrost.so meta.json NOTICE.txt)
+          rm -rf "$STAGE"
+          sha256sum "$OUT" | tee "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-kraid-kbase
+          path: |
+            PanVK-Kraid-*.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create release (tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" PanVK-Kraid-*.zip SHA256SUMS.txt \
+            --title "PanVK kbase + Kraid $GITHUB_REF_NAME" \
+            --notes "Build otomatis dari zenithblue-oss/panvk-kbase-android ($SOURCE_REF), Mesa 26.3.0-devel + crate Rust Kraid, dengan -Dpanfrost-rust=true. Untuk Mali-G615 MC2 (kbase CSF). Jalankan dengan env PAN_USE_KRAID=all agar Kraid dipakai; tanpa itu compiler C lama yang dipakai."
