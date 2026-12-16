@@ -102,12 +102,17 @@ jobs:
           } > /tmp/mesa.log 2>&1 || { tail -n 40 /tmp/mesa.log; exit 1; }
           tail -n 3 /tmp/mesa.log
 
-      - name: Apply kbase patches
+      - name: Prepare universal patch tree (includes jm-v7-wip)
         working-directory: zenith
         run: |
           set -uo pipefail
-          ./scripts/apply-patches.sh --profile "$PROFILE" > /tmp/patches.log 2>&1 || { tail -n 40 /tmp/patches.log; exit 1; }
-          tail -n 2 /tmp/patches.log
+          {
+            git -C work/mesa config user.email "ci@example.invalid"
+            git -C work/mesa config user.name "CI"
+            ./scripts/prepare-rc5-tree.sh --mesa "$PWD/work/mesa"
+            git -C work/mesa log -1 --oneline
+          } > /tmp/patches.log 2>&1 || { tail -n 60 /tmp/patches.log; exit 1; }
+          tail -n 3 /tmp/patches.log
 
       - name: Build host codegen tools
         working-directory: zenith
