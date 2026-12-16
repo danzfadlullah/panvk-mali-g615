@@ -30,30 +30,36 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-18 llvm-18-dev libclang-18-dev libclc-18-dev \
-            libllvmspirvlib-18-dev glslang-tools pkg-config libdrm-dev \
-            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri3-dev \
-            libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev \
-            libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev \
-            ca-certificates curl unzip zip git python3-pip python3-setuptools
-          python3 -m pip install --break-system-packages \
-            'meson>=1.7.0,<2' ninja mako packaging pyyaml
+          set -uo pipefail
+          {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends \
+              clang-18 llvm-18-dev libclang-18-dev libclc-18-dev \
+              libllvmspirvlib-18-dev glslang-tools pkg-config libdrm-dev \
+              libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri3-dev \
+              libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev \
+              libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev \
+              ca-certificates curl unzip zip git python3-pip python3-setuptools
+            python3 -m pip install -q --break-system-packages \
+              'meson>=1.7.0,<2' ninja mako packaging pyyaml
+          } > /tmp/apt.log 2>&1 || { tail -n 40 /tmp/apt.log; exit 1; }
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+          echo "deps installed"
 
       - name: Set up Rust toolchain for Android
         run: |
-          set -euo pipefail
-          rustup default stable
-          rustc --version
-          rustup target add aarch64-linux-android
-          cargo install bindgen-cli --version 0.71.1 --locked
-          bindgen --version
+          set -uo pipefail
+          {
+            rustup default stable
+            rustc --version
+            rustup target add aarch64-linux-android
+            cargo install bindgen-cli --version 0.71.1 --locked --quiet
+            bindgen --version
+          } > /tmp/rust.log 2>&1 || { tail -n 40 /tmp/rust.log; exit 1; }
+          tail -n 4 /tmp/rust.log
 
       - name: Cache Android NDK
         id: ndk-cache
@@ -73,46 +79,53 @@ jobs:
       - name: Fetch PanVK kbase source
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" zenith
+          git clone -q --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" zenith
           git -C zenith log -1 --oneline
 
       - name: Fetch pinned Mesa with Kraid crate
         working-directory: zenith
         run: |
-          set -euo pipefail
-          MESA_REPO=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaRepo'])")
-          MESA_COMMIT=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'])")
-          echo "Mesa commit: $MESA_COMMIT"
-          mkdir -p work/mesa
-          git -C work/mesa init -q
-          git -C work/mesa remote add origin "$MESA_REPO"
-          git -C work/mesa fetch --depth 1 origin "$MESA_COMMIT"
-          git -C work/mesa checkout -q --detach FETCH_HEAD
-          ./scripts/fetch-mesa.sh
-          test -f work/mesa/src/panfrost/compiler/kraid/lib.rs
-          ls work/mesa/src/panfrost/compiler/kraid | head -10
+          set -uo pipefail
+          {
+            MESA_REPO=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaRepo'])")
+            MESA_COMMIT=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'])")
+            echo "Mesa commit: $MESA_COMMIT"
+            mkdir -p work/mesa
+            git -C work/mesa init -q
+            git -C work/mesa remote add origin "$MESA_REPO"
+            git -C work/mesa fetch -q --depth 1 origin "$MESA_COMMIT"
+            git -C work/mesa checkout -q --detach FETCH_HEAD
+            ./scripts/fetch-mesa.sh
+            test -f work/mesa/src/panfrost/compiler/kraid/lib.rs
+            ls work/mesa/src/panfrost/compiler/kraid | wc -l
+          } > /tmp/mesa.log 2>&1 || { tail -n 40 /tmp/mesa.log; exit 1; }
+          tail -n 3 /tmp/mesa.log
 
       - name: Apply kbase patches
         working-directory: zenith
         run: |
-          set -euo pipefail
-          ./scripts/apply-patches.sh --profile "$PROFILE"
+          set -uo pipefail
+          ./scripts/apply-patches.sh --profile "$PROFILE" > /tmp/patches.log 2>&1 || { tail -n 40 /tmp/patches.log; exit 1; }
+          tail -n 2 /tmp/patches.log
 
       - name: Build host codegen tools
         working-directory: zenith
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-          meson --version
-          ./scripts/bootstrap-host-tools.sh
+          ./scripts/bootstrap-host-tools.sh > /tmp/host.log 2>&1 || { tail -n 80 /tmp/host.log; exit 1; }
+          tail -n 2 /tmp/host.log
 
       - name: Build Android target dependencies
         working-directory: zenith
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export ANDROID_NDK_ROOT="$HOME/android-ndk-${NDK_VERSION}"
-          ./scripts/build-android-deps.sh --api "$ANDROID_API" --ndk "$ANDROID_NDK_ROOT"
-          ./scripts/prepare-x11-headers.sh "$PWD/work/android-deps-x11"
+          {
+            ./scripts/build-android-deps.sh --api "$ANDROID_API" --ndk "$ANDROID_NDK_ROOT"
+            ./scripts/prepare-x11-headers.sh "$PWD/work/android-deps-x11"
+          } > /tmp/deps.log 2>&1 || { tail -n 40 /tmp/deps.log; exit 1; }
+          tail -n 2 /tmp/deps.log
 
       - name: Enable panfrost-rust and Rust Android cross settings
         working-directory: zenith
@@ -136,14 +149,14 @@ jobs:
           PY
           sed -i 's/-Dpanfrost-kmds=kbase/-Dpanfrost-kmds=kbase -Dpanfrost-rust=true/' scripts/build-android.sh
           grep -n 'panfrost-rust' scripts/build-android.sh
-          cat meson/android-aarch64.ini
 
       - name: Build PanVK driver with Kraid
         working-directory: zenith
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export ANDROID_NDK_ROOT="$HOME/android-ndk-${NDK_VERSION}"
-          ./scripts/build-android.sh --profile "$PROFILE" --api "$ANDROID_API" --ndk "$ANDROID_NDK_ROOT"
+          ./scripts/build-android.sh --profile "$PROFILE" --api "$ANDROID_API" --ndk "$ANDROID_NDK_ROOT" > /tmp/build.log 2>&1 || { tail -n 80 /tmp/build.log; exit 1; }
+          tail -n 2 /tmp/build.log
           ls -l "dist/android-${PROFILE}/libvulkan_panfrost.so"
 
       - name: Verify Kraid is compiled in
