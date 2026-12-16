@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 env:
   SOURCE_REPO: https://github.com/zenithblue-oss/panvk-kbase-android.git
@@ -213,3 +214,17 @@ jobs:
           gh release create "$GITHUB_REF_NAME" PanVK-Kraid-*.zip SHA256SUMS.txt \
             --title "PanVK kbase + Kraid $GITHUB_REF_NAME" \
             --notes "Build otomatis dari zenithblue-oss/panvk-kbase-android ($SOURCE_REF), Mesa 26.3.0-devel + crate Rust Kraid, dengan -Dpanfrost-rust=true. Untuk Mali-G615 MC2 (kbase CSF). Jalankan dengan env PAN_USE_KRAID=all agar Kraid dipakai; tanpa itu compiler C lama yang dipakai."
+
+      - name: Report failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          {
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            for f in /tmp/build.log /tmp/mesa.log /tmp/patches.log /tmp/host.log /tmp/deps.log /tmp/rust.log /tmp/apt.log; do
+              if [ -f "$f" ]; then echo "=== $f ==="; tail -n 60 "$f"; fi
+            done
+          } > /tmp/report.txt
+          gh issue create --title "Build failure $GITHUB_RUN_ID" --body-file /tmp/report.txt || true
