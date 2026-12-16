@@ -109,7 +109,7 @@ jobs:
           {
             git -C work/mesa config user.email "ci@example.invalid"
             git -C work/mesa config user.name "CI"
-            ./scripts/prepare-rc5-tree.sh --mesa "$PWD/work/mesa"
+            sh ./scripts/prepare-rc5-tree.sh --mesa "$PWD/work/mesa"
             git -C work/mesa log -1 --oneline
           } > /tmp/patches.log 2>&1 || { tail -n 60 /tmp/patches.log; exit 1; }
           tail -n 3 /tmp/patches.log
