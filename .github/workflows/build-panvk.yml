@@ -1,0 +1,95 @@
+name: Build PanVK (kbase)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Commit atau tag dari JimVulkan/mali-panvk'
+        required: false
+        default: '58f2c55854bd48b18df756edb11f187af9cd2fde'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  MESA_REPO: https://github.com/JimVulkan/mali-panvk.git
+  MESA_REF: ${{ github.event.inputs.mesa_ref || '58f2c55854bd48b18df756edb11f187af9cd2fde' }}
+  NDK_VERSION: r29
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 llvm-18-dev libclang-18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev glslang-tools pkg-config ca-certificates zip
+          python3 -m pip install --break-system-packages meson ninja mako packaging pyyaml
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch PanVK source (Mesa 27 + mali_kbase)
+        run: |
+          set -euo pipefail
+          git clone "$MESA_REPO" src
+          git -C src checkout "$MESA_REF"
+          git -C src log -1 --oneline
+
+      - name: Cache Android NDK
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk-${{ env.NDK_VERSION }}
+          key: android-ndk-${{ env.NDK_VERSION }}
+
+      - name: Download Android NDK
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/ndk.zip -d "$HOME"
+          rm -f /tmp/ndk.zip
+
+      - name: Verify NDK
+        run: |
+          test -x "$HOME/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+
+      - name: Build driver
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ./build.sh "$HOME/android-ndk-${NDK_VERSION}"
+          ls -l dist/
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd src/dist
+          sha256sum *.zip | tee SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-kbase-${{ env.MESA_REF }}
+          path: |
+            src/dist/*.zip
+            src/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create release (tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" src/dist/*.zip src/dist/SHA256SUMS.txt \
+            --title "PanVK kbase $GITHUB_REF_NAME" \
+            --notes "Build otomatis dari JimVulkan/mali-panvk commit ${MESA_REF} (Mesa 27 + kbase). Untuk Mali-G615 MC2. Hanya untuk aplikasi yang bisa memuat driver Vulkan custom (Winlator/emulator/launcher)."
